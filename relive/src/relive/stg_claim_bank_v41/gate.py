@@ -138,7 +138,7 @@ def _validate_slots(graph, scope, claim_ids, requirement_ids, root_errors, legac
     return retained, audit
 
 
-def validate(raw, row, *, legacy=False):
+def validate(raw, row, *, legacy=False, constraint_errors=()):
     scope = scope_from_question(row["question"])
     requirement_ids = {item["requirement_id"] for item in row["requirements"]}
     root_errors = []
@@ -161,6 +161,7 @@ def validate(raw, row, *, legacy=False):
         for issue in graph["requirement_issues"]:
             if issue["requirement_id"] not in requirement_ids:
                 root_errors.append("REQUIREMENT_ISSUE_REFERENCE_INVALID")
+    root_errors.extend(constraint_errors)
     counts = _identifier_counts(source_claims, "claim_id")
     raw_claims = _items(original, "claims")
     query_times = {Decimal(str(time)): time for time in scope["query_times_seconds"]}

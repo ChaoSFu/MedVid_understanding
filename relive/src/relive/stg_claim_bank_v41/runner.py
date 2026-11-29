@@ -1,4 +1,4 @@
-"""Run question-bound STG template generation with the existing V4.1 backend."""
+"""Run constrained STG template generation with the existing V4.1 backend."""
 from collections import Counter
 import json
 from pathlib import Path
@@ -8,11 +8,12 @@ from relive.config import load_config
 from relive.claim_bank.pipeline import ReplayBackend
 from relive.claim_revalidation.offline import write, read_json, digest
 from relive.hypothesis_graph.sources import rows
-from relive.hypothesis_graph.runner import GenerationEnvelope
 from relive.storage.artifacts import ArtifactStore, stable_hash
 from relive.storage.cache import Budget, CachedInference
 from relive.stage2_single_pass_v41.runner import implementation_hash as core_hash
 from relive.stage2_single_pass_v41.storage import verify, seal, save, checkpoint
+from relive.v2.token_json_constraint import TokenLevelGroundingConstraint
+from .constraint import STGClaimJsonGrammar, completion_errors
 from .contract import BATCH_VERSION as VERSION, VERSION as GENERATOR_VERSION, protocol, prompt_for
 from .data import load_data, bind_stage1
 from .gate import generation_status, validate
@@ -20,7 +21,24 @@ from .scope import scope_from_question
 
 
 def implementation_hash():
-    return stable_hash({'core_v41': core_hash(), 'batch': {p.name: digest(p) for p in sorted(Path(__file__).parent.glob('*.py'))}})
+    package = Path(__file__).parent
+    return stable_hash({
+        'core_v41': core_hash(),
+        'batch': {p.name: digest(p) for p in sorted(package.glob('*.py'))},
+        'token_constraint_adapter_sha256': digest(package.parent / 'v2/token_json_constraint.py'),
+    })
+
+
+class _ConstraintReplayBackend(ReplayBackend):
+    def infer_with_token_constraint(self, request, constraint):
+        return self.infer(request)
+
+
+def _completion_errors(result, grammar):
+    if result['call']['execution_status'] != 'OK':
+        return ['STG_CONSTRAINED_INFERENCE_FAILED']
+    return completion_errors(grammar, result['raw_response'], result['generation_metadata'],
+                             result['constraint_metadata'])
 
 
 def _no_request_status(row, on_unplanned):
@@ -38,6 +56,8 @@ def run(*, data_dir, stage1_bank, config_path, cache_dir, output_dir, limit=None
     if replay_from and (resume or dry_run or _backend): raise ValueError('REPLAY_FLAGS_INVALID')
     runtime, _ = load_data(data_dir); upstream, upstream_binding = bind_stage1(runtime, stage1_bank)
     cfg = load_config(config_path)
+    if cfg['backend']['kind'] not in ('mock', 'local_hf'):
+        raise ValueError('STG_TOKEN_CONSTRAINT_BACKEND_UNAVAILABLE')
     if cfg['backend'].get('max_retries', 0) != 0 or (cfg['backend']['kind'] != 'mock' and cfg['backend'].get('generation', {}).get('do_sample') is not False):
         raise ValueError('GREEDY_ZERO_RETRY_REQUIRED')
     if cfg['backend']['kind'] != 'mock' and upstream_binding['synthetic_stage1']: raise ValueError('SYNTHETIC_STAGE1_FOR_REAL_MODEL_FORBIDDEN')
@@ -86,13 +106,15 @@ def run(*, data_dir, stage1_bank, config_path, cache_dir, output_dir, limit=None
     with ArtifactStore(out).run_lock():
         backend = None
         if not dry_run and any(reason is None for reason in no_request.values()):
-            if prior: backend = ReplayBackend(prior['backend_fingerprint'], cfg['backend'])
+            if prior:
+                backend = _ConstraintReplayBackend(prior['backend_fingerprint'], cfg['backend'])
+            elif cfg['backend']['kind'] == 'mock':
+                from .fixtures import MockAdapter
+                backend = _backend or MockAdapter(cfg['backend'])
             else:
-                if cfg['backend']['kind'] == 'mock':
-                    from .fixtures import MockAdapter
-                    inner = _backend or MockAdapter(cfg['backend'])
-                else: inner = make_backend(cfg['backend'])
-                backend = GenerationEnvelope(inner)
+                backend = make_backend(cfg['backend'])
+            if not callable(getattr(backend, 'infer_with_token_constraint', None)):
+                raise ValueError('STG_TOKEN_CONSTRAINT_BACKEND_UNAVAILABLE')
         synthetic = not dry_run and (
             backend.synthetic if backend is not None else cfg['backend']['kind'] == 'mock'
         )
@@ -106,34 +128,50 @@ def run(*, data_dir, stage1_bank, config_path, cache_dir, output_dir, limit=None
         budget = Budget(budget_limit); inference = CachedInference(backend, ArtifactStore(Path(cache_dir) / VERSION)) if backend else None
         results = []; resumed = 0
         for i, row in enumerate(selected):
+            skip_reason = no_request[row['sample_key']]
+            grammar = STGClaimJsonGrammar.for_row(row) if skip_reason is None else None
             path = out / 'checkpoints' / (row['sample_key'] + '.json')
             if path.exists():
                 result = checkpoint(path, identity); resumed += 1
                 if any(result[k] != row[k] for k in row): raise ValueError('CHECKPOINT_PUBLIC_INPUT_CHANGED')
             else:
                 result = {**row, 'raw_response': None, 'generation_metadata': {}, 'call': None, 'gate': None,
+                          'constraint_metadata': {}, 'constraint_errors': [],
                           'generation_status': 'NOT_EXECUTED', 'synthetic_test': synthetic}
-                if no_request[row['sample_key']]:
-                    result['generation_status'] = no_request[row['sample_key']]
+                if skip_reason:
+                    result['generation_status'] = skip_reason
                 elif inference:
                     prompt = prompt_for(row)
                     request = {'stage': 'stage2_stg_query_templates', 'prompt_version': GENERATOR_VERSION,
                                'prompt': prompt, 'image_paths': [], 'frame_ids': [], 'context': {'qa_type': 'stg'},
+                               'token_constraint_identity': grammar.identity(),
                                'stg_batch_binding': {'identity': identity, 'sample_key': row['sample_key']}}
                     cached = inference.has_terminal_result(request)
                     if prior and not cached: raise ValueError('EXACT_REPLAY_CACHE_MISS')
                     if cached or budget.new_calls < max_new_calls:
-                        c = inference.call(request, budget); record = read_json(c['raw_response_ref'])
-                        envelope = json.loads(c['raw_text']) if c['execution_status'] == 'OK' else {}
-                        raw = envelope.get('raw_response')
-                        gate = validate(raw, row)
-                        result.update(raw_response=raw, generation_metadata=envelope.get('generation_metadata', {}), gate=gate,
-                                      call={k: c[k] for k in ('execution_status', 'failure_reason', 'cache_key', 'raw_response_ref')},
-                                      recorded_latency_seconds=record['latency_seconds'], prompt_sha256=stable_hash(prompt),
-                                      generation_status=generation_status(gate))
+                        c = inference.call_with_token_constraint(
+                            request, budget, lambda: TokenLevelGroundingConstraint(grammar),
+                        )
+                        if prior and budget.new_calls:
+                            raise ValueError('EXACT_REPLAY_NEW_ATTEMPT_FORBIDDEN')
+                        record = read_json(c['raw_response_ref'])
+                        result.update(
+                            raw_response=c['raw_text'],
+                            generation_metadata=c['generation_metadata'] or {},
+                            constraint_metadata=c['constraint_metadata'] or {},
+                            call={k: c[k] for k in ('execution_status', 'failure_reason', 'cache_key', 'raw_response_ref')},
+                            recorded_latency_seconds=record['latency_seconds'],
+                            prompt_sha256=stable_hash(prompt),
+                        )
+                        errors = _completion_errors(result, grammar)
+                        gate = validate(result['raw_response'], row, constraint_errors=errors)
+                        result.update(gate=gate, constraint_errors=errors, generation_status=generation_status(gate))
                 if result['generation_status'] != 'NOT_EXECUTED': save(path, result, identity)
             if result['gate'] is not None:
-                if result['gate'] != validate(result['raw_response'], row):
+                errors = _completion_errors(result, grammar)
+                if (result['constraint_errors'] != errors
+                        or result['gate'] != validate(result['raw_response'], row, constraint_errors=errors)
+                        or result['generation_status'] != generation_status(result['gate'])):
                     raise ValueError('RESULT_GATE_MISMATCH')
             if prior and result != previous[row['sample_key']]: raise ValueError('EXACT_REPLAY_RESULT_MISMATCH')
             results.append(result)
@@ -153,6 +191,13 @@ def run(*, data_dir, stage1_bank, config_path, cache_dir, output_dir, limit=None
                    'claim_count': len(claims), 'synthetic_test': synthetic, 'conditioning_counts': dict(Counter(r['conditioning'] for r in results)),
                    'query_scope_status_counts': dict(Counter(r['query_scope']['status'] for r in results)),
                    'claim_predicate_counts': dict(Counter(c['predicate'] for c in claims)),
+                   'constraint_failure_count': sum(bool(r['constraint_errors']) for r in results),
+                   'constraint_error_counts': dict(Counter(error for r in results for error in r['constraint_errors'])),
+                   'truncated_response_count': sum(
+                       r['generation_metadata'].get('reached_max_new_tokens') is True
+                       or r['generation_metadata'].get('finish_reason') == 'MAX_NEW_TOKENS'
+                       for r in results
+                   ),
                    'generation_status_counts': dict(Counter(r['generation_status'] for r in results)),
                    'gate_state_counts': dict(Counter(a['state'] for gate in audits for a in gate['claim_audit'])),
                    'root_error_counts': dict(Counter(error for gate in audits for error in gate['root_errors'])),

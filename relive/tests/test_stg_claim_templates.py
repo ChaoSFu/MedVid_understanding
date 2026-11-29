@@ -89,9 +89,11 @@ class QueryScopeTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def test_typed_visibility_occurs_once_and_association_uses_only_public_grid(self):
-        gate = validate(plan(typed(), typed("H2", SAME_INSTANCE), typed("H3")), public())
+        gate = validate(plan(typed(), typed("H2", SAME_INSTANCE)), public())
         self.assertEqual([item["predicate"] for item in gate["claims"]], [VISIBLE, SAME_INSTANCE])
-        self.assertIn("DUPLICATE_STG_TEMPLATE", gate["claim_audit"][2]["errors"])
+        duplicate = validate(plan(typed(), typed("H2")), public())
+        self.assertEqual(len(duplicate["claims"]), 1)
+        self.assertIn("DUPLICATE_STG_TEMPLATE", duplicate["claim_audit"][1]["errors"])
         visibility, association = gate["claims"]
         self.assertEqual(visibility["text"], 'The target "Own hands left" is visible at time t.')
         self.assertEqual(association["query_binding"]["parameters"], ["t_i", "t_j"])
@@ -126,10 +128,12 @@ class GateTests(unittest.TestCase):
             {**typed("H4"), "target": "forceps"},
             typed("H5", requirements=("R404",)),
         ]
-        gate = validate(plan(typed(), *invalid), public())
-        self.assertEqual(gate["root_errors"], [])
-        self.assertEqual([item["claim_id"] for item in gate["claims"]], ["H1"])
-        self.assertTrue(all(item["state"] == "REJECTED" for item in gate["claim_audit"][1:]))
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                gate = validate(plan(typed(), candidate), public())
+                self.assertEqual(gate["root_errors"], [])
+                self.assertEqual([item["claim_id"] for item in gate["claims"]], ["H1"])
+                self.assertEqual(gate["claim_audit"][1]["state"], "REJECTED")
 
     def test_malformed_graph_still_blocks_all_claims(self):
         for raw in [

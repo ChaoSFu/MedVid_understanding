@@ -11,6 +11,7 @@ from relive.claim_bank.pipeline import generate
 from relive.backends.mock import MockBackend
 from relive.stg_claim_bank_v41.contract import LEGACY_BATCH_VERSION, VERSION, prompt_for, protocol
 from relive.stg_claim_bank_v41.data import prepare, load_data, bind_stage1, find_stage1
+from relive.stg_claim_bank_v41.fixtures import MockAdapter
 from relive.stg_claim_bank_v41.revalidation import revalidate
 from relive.stg_claim_bank_v41.runner import run
 from relive.stg_claim_bank_v41.scope import scope_from_question
@@ -87,6 +88,8 @@ class BatchTests(unittest.TestCase):
         r = run(**self.kw)
         self.assertEqual(r['stage1_new_calls'], 0); self.assertEqual(r['usage_this_invocation']['new_calls'], 2)
         self.assertEqual(r['image_reads'], 0); self.assertEqual(r['repair_calls'], 0)
+        self.assertEqual(r['constraint_failure_count'], 0)
+        self.assertEqual(r['truncated_response_count'], 0)
         self.assertEqual(old, digest(self.stage1 / 'claim_bank.jsonl'))
         self.assertEqual(len(rows(self.root / 'run/claim_bank.jsonl')), 2)
 
@@ -103,6 +106,39 @@ class BatchTests(unittest.TestCase):
             r = run(**{**self.kw, 'output_dir': self.root / 'replay'}, replay_from=self.root / 'run', max_new_calls=0)
         self.assertEqual(r['usage_this_invocation']['new_calls'], 0)
         self.assertEqual((self.root / 'run/claim_bank.jsonl').read_bytes(), (self.root / 'replay/claim_bank.jsonl').read_bytes())
+
+    def test_constrained_cache_binds_the_sample_grammar_and_completion(self):
+        run(**self.kw)
+        first, second = rows(self.root / 'run/claim_bank.jsonl')
+        for result in (first, second):
+            record = read_json(result['call']['raw_response_ref'])
+            grammar = record['identity']['request']['token_constraint_identity']
+            expected = sorted(item['requirement_id'] for item in result['requirements'])
+            self.assertEqual(grammar['grammar_spec']['requirement_ids'], expected)
+            self.assertEqual(record['raw_text'], result['raw_response'])
+            self.assertEqual(record['constraint_metadata'], result['constraint_metadata'])
+            self.assertEqual(record['constraint_metadata']['execution']['final_prefix_status'], 'COMPLETE')
+        self.assertNotEqual(first['constraint_metadata']['binding'], second['constraint_metadata']['binding'])
+
+    def test_token_limit_blocks_valid_looking_claims_and_replays_the_failure(self):
+        class AtTokenLimit(MockAdapter):
+            def infer_with_token_constraint(self, request, constraint):
+                generated = super().infer_with_token_constraint(request, constraint)
+                generated['generation_metadata'].update(finish_reason='MAX_NEW_TOKENS',
+                                                         reached_max_new_tokens=True)
+                return generated
+
+        backend = AtTokenLimit({'kind': 'mock', 'model': 'test-token-limit', 'max_retries': 0})
+        result = run(**self.kw, _backend=backend)
+        self.assertEqual(result['generation_status_counts'], {'MODEL_OR_SCHEMA_FAILURE': 2})
+        self.assertEqual(result['claim_count'], 0)
+        self.assertEqual(result['constraint_failure_count'], 2)
+        self.assertEqual(result['truncated_response_count'], 2)
+        self.assertEqual(result['constraint_error_counts'], {'STG_TOKEN_CONSTRAINT_TOKEN_LIMIT': 2})
+        replay = run(**{**self.kw, 'output_dir': self.root / 'replay'}, replay_from=self.root / 'run')
+        self.assertEqual(replay['usage_this_invocation']['new_calls'], 0)
+        self.assertEqual(replay['constraint_error_counts'], result['constraint_error_counts'])
+        self.assertEqual(backend.calls, 2)
 
     def test_replay_miss_fails_closed(self):
         run(**self.kw)

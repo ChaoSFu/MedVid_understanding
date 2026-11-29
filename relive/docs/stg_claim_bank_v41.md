@@ -2,7 +2,7 @@
 
 The STG batch uses a dedicated prompt and validator with the V4.1 Qwen3.5-9B
 backend and one Stage-2 attempt per eligible record. The generator version is
-`relive-stage2-stg-query-templates-v2`.
+`relive-stage2-stg-query-templates-v3`.
 
 - The original question supplies the exact target, time range, and stride.
   `query_scope` retains the question quote and the grid from start + n × stride
@@ -15,6 +15,14 @@ backend and one Stage-2 attempt per eligible record. The generator version is
   renders the claim with the literal target from the question, including details
   such as "Own hands left". Claim and evidence statuses are `UNVERIFIED` and
   `NOT_SEARCHED`.
+- A token grammar masks the model's logits to the compact JSON plan, with
+  quoted field names, distinct frozen requirement IDs, and one claim per
+  allowed predicate. It also supports an explicit `UNABLE_TO_PLAN` outcome.
+  EOS is allowed only after the object closes. Each cached response retains the
+  grammar identity and the decoder's stopping metadata.
+- The runtime validates the returned bytes against the grammar independently.
+  An incomplete response or a token-limit stop blocks claim retention and is
+  reported in `constraint_failure_count` and `truncated_response_count`.
 - Invalid slots are audited individually. An invalid JSON document or malformed
   graph container blocks the response. An unknown or ambiguous request produces
   `UNRESOLVED_QUERY_SCOPE` before inference.
@@ -59,22 +67,33 @@ and costs zero model or cache calls.
 ## Fresh 15-record smoke
 
 The first 15 original STG records cover all five request patterns and all three
-source datasets. After reading the offline report, run the smoke and replay
-using the new cache path. Pick the available GPU before running fresh inference.
+source datasets. Follow the published sample order and reuse the original
+Stage-1 bank. From the updated checkout, source the old `server_variables.sh`,
+then set `PYTHONPATH` to the updated `relive/src`. Use a new output root for this
+constrained run and pick an available GPU.
 
 ```bash
+V3_ROOT="$(dirname -- "$STG_OUT")/stg_query_templates_v3_$(date +%Y%m%d_%H%M%S)"
+mkdir "$V3_ROOT"
 STG_ARGS=(--data-dir "$STG_DATA_DIR" --stage1-bank "$STG_STAGE1"
-  --config "$STG_CONFIG" --cache-dir "$NEW_ROOT/cache")
+  --config "$STG_CONFIG" --cache-dir "$V3_ROOT/cache")
 
-CUDA_VISIBLE_DEVICES=0 python -u -m relive.stg_claim_bank_v41 --mode run --limit 15 \
-  "${STG_ARGS[@]}" --output-dir "$NEW_ROOT/smoke15"
+python -m relive.stg_claim_bank_v41 --mode preflight --limit 15 \
+  "${STG_ARGS[@]}" --output-dir "$V3_ROOT/preflight"
+
+CUDA_VISIBLE_DEVICES=0 python -u -m relive.stg_claim_bank_v41 --mode run --limit 15 --max-new-calls 15 \
+  "${STG_ARGS[@]}" --output-dir "$V3_ROOT/smoke15"
 
 python -m relive.stg_claim_bank_v41 --mode replay --limit 15 --max-new-calls 0 \
-  "${STG_ARGS[@]}" --run-dir "$NEW_ROOT/smoke15" --output-dir "$NEW_ROOT/smoke15_replay"
+  "${STG_ARGS[@]}" --run-dir "$V3_ROOT/smoke15" --output-dir "$V3_ROOT/smoke15_replay"
 
-cat "$NEW_ROOT/smoke15/generation_summary.json"
-cat "$NEW_ROOT/smoke15_replay/cache_replay_audit.json"
+cat "$V3_ROOT/smoke15/generation_summary.json"
+cat "$V3_ROOT/smoke15_replay/cache_replay_audit.json"
 ```
+
+The smoke checks for zero parse failures, constraint failures, and token-limit
+stops. Replay must be exact and use zero new model calls. The number of retained
+templates is reported separately from these structural checks.
 
 If the saved path to Stage 1 is unavailable, find a compatible sealed Stage-1
 bank with `--mode find-stage1 --data-dir "$STG_DATA_DIR" --search-root DIR`, or
