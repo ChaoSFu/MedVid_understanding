@@ -367,3 +367,8 @@ on 22 development samples. It does not integrate the library into the existing
 ReliVE runtime. Knowledge remains pending medical review. See
 [the Stage 1 RAG runbook](STAGE1_RAG_RUNBOOK.zh-CN.md) for offline tests,
 server commands, bounded repair, read-only replay, and human comparison.
+
+For the subsequent flat-output revision, use the independent
+[`RAG.stage1_rag_v11` runbook](stage1_rag_v11/README.zh-CN.md). It inherits the
+same frozen v1 cohort, retrieval and model configuration, adds field-level
+repair protection and stopping metadata, and leaves the v1 implementation intact.
