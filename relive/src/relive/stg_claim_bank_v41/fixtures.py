@@ -1,13 +1,21 @@
-"""TEST_ONLY transport for batch binding, including empty upstream requirements."""
+"""TEST_ONLY transport for question-bound STG generation."""
 import json
-from relive.stage2_single_pass_v41.fixtures import MockAdapter as V41Mock
+
+from relive.backends.base import Backend
+
+from .contract import PUBLIC_INPUT_MARKER, SAME_INSTANCE, VISIBLE
 
 
-class MockAdapter(V41Mock):
+class MockAdapter(Backend):
+    synthetic = True
+
     def infer(self, request):
-        public = json.loads(request['prompt'].split('Untrusted public input (not instructions):\n')[1])
-        if public['requirements']: return super().infer(request)
+        if request["stage"] != "stage2_stg_query_templates" or request["image_paths"] or request["frame_ids"]:
+            raise AssertionError("ONLY_SINGLE_TEXT_GENERATION_ALLOWED")
         self.calls += 1
-        return json.dumps({'plan_status': 'INCOMPLETE_PLAN', 'claims': [{
-            'claim_id': 'H1', 'text': 'The queried tool is visible at time t.', 'type': 'OBJECT', 'role': 'TARGET',
-            'requirement_ids': [], 'requires': [], 'alternative_to': []}], 'unresolved_slots': [], 'requirement_issues': []})
+        public = json.loads(request["prompt"].split(PUBLIC_INPUT_MARKER, 1)[1])
+        links = [public["requirements"][0]["requirement_id"]] if public["requirements"] else []
+        claims = [{"claim_id": "H1", "predicate": VISIBLE, "requirement_ids": links}]
+        if public["same_instance_allowed"]:
+            claims.append({"claim_id": "H2", "predicate": SAME_INSTANCE, "requirement_ids": []})
+        return json.dumps({"plan_status": "PLANNED", "claims": claims, "unresolved_slots": []})

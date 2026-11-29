@@ -9,9 +9,14 @@ from relive.storage.artifacts import stable_hash
 from relive.claim_revalidation.offline import write, read_json, digest
 from relive.claim_bank.pipeline import generate
 from relive.backends.mock import MockBackend
+from relive.stg_claim_bank_v41.contract import LEGACY_BATCH_VERSION, VERSION, prompt_for, protocol
 from relive.stg_claim_bank_v41.data import prepare, load_data, bind_stage1, find_stage1
+from relive.stg_claim_bank_v41.revalidation import revalidate
 from relive.stg_claim_bank_v41.runner import run
-from relive.stage2_single_pass_v41.contract import prompt_for
+from relive.stg_claim_bank_v41.scope import scope_from_question
+from relive.stage2_single_pass_v41.contract import protocol as v41_protocol
+from relive.stage2_single_pass_v41.gate import validate as validate_v41
+from relive.stage2_single_pass_v41.storage import seal
 from relive.hypothesis_graph.sources import rows
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,17 +24,23 @@ S1_CONFIG = ROOT / 'configs/claim_bank_mock_v11.yaml'
 CONFIG = ROOT / 'configs/stage2_v41_mock.yaml'
 
 
-def make_data(root):
+def make_data(root, questions=None):
+    if questions is None:
+        questions = [
+            "List the positions of the forceps between 0 and 8 seconds, sampled every 8 seconds.",
+            "Track the Own hands left from 8.0 to 40.0 seconds, predicting its location every 8 seconds.",
+        ]
     source = [{'id': 'DUPLICATE_ID', 'qa_type': 'stg', 'dataset_name': 'TEST_ONLY', 'data_source': 'TEST_ONLY',
                'video': ['/not-present/frame.jpg'], 'sampled_video_frames': [0], 'metadata': {'video_id': 'fixture', 'hidden_answer': 'GT_SENTINEL'},
-               'conversations': [{'from': 'human', 'value': f'Track the queried tool in query {i}.'},
-                                 {'from': 'gpt', 'value': 'GT_SENTINEL'}], 'struc_info': 'GT_SENTINEL', 'RC_info': 'GT_SENTINEL'} for i in range(2)]
+               'conversations': [{'from': 'human', 'value': question},
+                                 {'from': 'gpt', 'value': 'GT_SENTINEL'}], 'struc_info': 'GT_SENTINEL', 'RC_info': 'GT_SENTINEL'}
+              for question in questions]
     file = root / 'stg.json'; save = root / 'source_index.jsonl'; write(file, source)
     mapping = [{'subset': 'stg', 'subset_file': file.name, 'subset_record_index': i, 'source_record_index': 100+i,
                 'source_dataset_sha256': 'a'*64, 'source_sample_key': f'medvidu-{"a"*64}-{100+i:06d}',
                 'source_record_canonical_sha256': stable_hash(r)} for i, r in enumerate(source)]
     write(save, mapping, jsonl=True)
-    prepare(file, save, root / 'data', expected_count=2)
+    prepare(file, save, root / 'data', expected_count=len(source))
     return file, save
 
 
@@ -59,7 +70,8 @@ class BatchTests(unittest.TestCase):
     def test_runtime_and_prompt_gt_isolation(self):
         text = (self.data / 'runtime_manifest.jsonl').read_text(); self.assertNotIn('GT_SENTINEL', text)
         runtime, _ = load_data(self.data); upstream, _ = bind_stage1(runtime, self.stage1)
-        p = prompt_for({**runtime[0], 'requirements': upstream[0]['requirements']})
+        p = prompt_for({**runtime[0], 'requirements': upstream[0]['requirements'],
+                        'query_scope': scope_from_question(runtime[0]['question'])})
         self.assertNotIn('GT_SENTINEL', p); self.assertNotIn('/not-present/frame.jpg', p)
 
     def test_canonical_binding_tamper_detected(self):
@@ -130,6 +142,11 @@ class BatchTests(unittest.TestCase):
         r = run(**self.kw)
         for key in ('repair_calls', 'critic_calls', 'certificate_writes', 'new_verified_count'): self.assertEqual(r[key], 0)
         self.assertTrue(all(c['status'] == 'UNVERIFIED' and c['evidence_status'] == 'NOT_SEARCHED' for c in rows(self.root / 'run/claims.jsonl')))
+        first, second = rows(self.root / 'run/claim_bank.jsonl')
+        self.assertEqual(first['query_scope']['query_times_seconds'], [0.0, 8.0])
+        self.assertEqual(len(first['gate']['claims']), 1)
+        self.assertEqual(second['gate']['claims'][0]['query_binding']['target_label'], 'Own hands left')
+        self.assertEqual(len(second['gate']['claims']), 2)
 
     def test_data_discovery_does_not_choose_synthetic_banks(self):
         with self.assertRaisesRegex(ValueError, 'SELECTION_REQUIRED'): find_stage1(self.data, self.root)
@@ -145,11 +162,10 @@ class BatchTests(unittest.TestCase):
         run(**self.kw)
         with self.assertRaisesRegex(ValueError, 'NEW_OUTPUT'): run(**self.kw)
 
-    def test_same_generator_gate_and_backend_as_v41(self):
-        from relive.stg_claim_bank_v41 import runner as batch
-        from relive.stage2_single_pass_v41 import contract, gate
+    def test_versioned_stg_generator_keeps_v41_backend(self):
         from relive.config import load_config
-        self.assertIs(batch.prompt_for, contract.prompt_for); self.assertIs(batch.validate, gate.validate)
+        self.assertNotEqual(VERSION, v41_protocol()['version'])
+        self.assertEqual(protocol()['parent_v41_protocol_sha256'], v41_protocol()['protocol_sha256'])
         self.assertEqual(load_config(ROOT/'configs/qwen35_9b_stg_claim_bank_v41.yaml')['backend'],
                          load_config(ROOT/'configs/qwen35_9b_stage2_v41.yaml')['backend'])
 
@@ -165,6 +181,73 @@ class BatchTests(unittest.TestCase):
         with patch('relive.stg_claim_bank_v41.runner.make_backend', side_effect=AssertionError('MODEL_LOAD')):
             with self.assertRaisesRegex(ValueError, 'SYNTHETIC_STAGE1'):
                 run(**{**self.kw, 'config_path': ROOT/'configs/qwen35_9b_stg_claim_bank_v41.yaml'})
+
+    def test_unsupported_question_emits_no_claim_and_uses_no_request(self):
+        alternate = self.root / 'unsupported'
+        alternate.mkdir()
+        make_data(alternate, ['Where is the surgical instrument?'])
+        data, stage1 = alternate / 'data', alternate / 'stage1'
+        generate(runtime_manifest=str(data / 'runtime_manifest.jsonl'), output_dir=str(stage1),
+                 stage=1, config_path=str(S1_CONFIG), cache_dir=str(alternate / 'stage1_cache'),
+                 protocol_version='v1.1')
+        kw = {**self.kw, 'data_dir': data, 'stage1_bank': stage1}
+        with patch('relive.stg_claim_bank_v41.fixtures.MockAdapter', side_effect=AssertionError('MODEL_LOAD')):
+            result = run(**kw)
+            replay = run(**{**kw, 'output_dir': alternate / 'replay'},
+                         replay_from=self.root / 'run', max_new_calls=0)
+        self.assertEqual(result['generation_status_counts'], {'UNRESOLVED_QUERY_SCOPE': 1})
+        self.assertEqual(result['usage_this_invocation']['calls'], 0)
+        self.assertEqual(replay['usage_this_invocation']['new_calls'], 0)
+        self.assertTrue(replay['synthetic_test'])
+
+    def test_offline_revalidation_is_sealed_and_keeps_legacy_bytes(self):
+        source = self.root / 'legacy'
+        source.mkdir()
+        runtime, _ = load_data(self.data)
+        upstream, _ = bind_stage1(runtime, self.stage1)
+        public = runtime[0]
+        requirements = upstream[0]['requirements']
+        raw = json.dumps({
+            'plan_status': 'PLANNED',
+            'claims': [{'claim_id': 'H1', 'text': 'The forceps is visible at time t=8.0s.', 'type': 'OBJECT',
+                        'role': 'TARGET', 'requirement_ids': [], 'requires': [], 'alternative_to': []}],
+            'unresolved_slots': [{'slot_id': 'S1', 'purpose': 'Search at 0, 4, and 8 seconds.', 'status': 'UNBOUND'}],
+            'requirement_issues': [],
+        })
+        old = {
+            'sample_key': public['sample_key'], 'source_record_index': public['source_record_index'],
+            'question': public['question'], 'question_sha256': stable_hash(public['question']), 'qa_type': 'stg',
+            'requirements': requirements, 'requirements_sha256': stable_hash(requirements),
+            'conditioning': 'FROZEN_REQUIREMENTS', 'raw_response': raw,
+            'generation_status': 'MODEL_OR_SCHEMA_FAILURE', 'synthetic_test': True,
+        }
+        old['gate'] = validate_v41(raw, old)
+        self.assertEqual(old['gate']['claims'], [])
+        write(source / 'claim_bank.jsonl', [old], jsonl=True)
+        seal(source, format=LEGACY_BATCH_VERSION, dry_run=False, complete=True, synthetic_test=True,
+             selected_keys=[public['sample_key']], identity={
+                 'generator_protocol_sha256': v41_protocol()['protocol_sha256'],
+                 'data_manifest_sha256': digest(self.data / 'manifest.json'),
+             })
+        historical = {p.name: digest(p) for p in source.iterdir()}
+        out = self.root / 'diagnostics'
+        with patch('relive.stg_claim_bank_v41.runner.make_backend', side_effect=AssertionError('MODEL_LOAD')):
+            report = revalidate(run_dir=source, data_dir=self.data, output_dir=out)
+        self.assertEqual(report['coverage_transitions'], {'GAINED_RETAINED_TEMPLATE': 1})
+        self.assertEqual(report['model_calls_made'], 0)
+        self.assertEqual(report['cache_writes'], 0)
+        self.assertEqual({p.name: digest(p) for p in source.iterdir()}, historical)
+        recovered = rows(out / 'revalidation_rows.jsonl')[0]
+        self.assertEqual(recovered['raw_response'], raw)
+        self.assertEqual(recovered['gate']['claims'][0]['query_binding']['eligible_query_times_seconds'], [8.0])
+        self.assertTrue(recovered['diagnostic_only'])
+        with self.assertRaisesRegex(ValueError, 'NEW_SEPARATE'):
+            revalidate(run_dir=source, data_dir=self.data, output_dir=out)
+        with self.assertRaisesRegex(ValueError, 'NEW_SEPARATE'):
+            revalidate(run_dir=source, data_dir=self.data, output_dir=source / 'nested')
+        (source / 'claim_bank.jsonl').write_text('{"tampered": true}\n')
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_HASH_INVALID'):
+            revalidate(run_dir=source, data_dir=self.data, output_dir=self.root / 'tamper_report')
 
 
 if __name__ == '__main__': unittest.main()
