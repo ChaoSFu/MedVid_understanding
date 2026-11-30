@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Sequence
 
 from PIL import Image, ImageChops
@@ -67,14 +69,26 @@ def regions_equal(a: Sequence[float], b: Sequence[float]) -> bool:
     return tuple(validate_region(a)) == tuple(validate_region(b))
 
 
-def save_intervention(path: str | Path, image: Image.Image) -> dict[str, Any]:
+def save_intervention(path: str | Path, image: Image.Image, *, existing_only: bool = False) -> dict[str, Any]:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    created = False
+    if not target.exists() and not existing_only:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".pending-") as pending:
+            image.save(pending, format="PNG")
+            pending.flush()
+            os.fsync(pending.fileno())
+            try:
+                os.link(pending.name, target)
+                created = True
+            except FileExistsError:
+                pass
+    if existing_only and not target.is_file():
+        raise ValueError("REPLAY_INTERVENTION_MISSING")
+    if not created:
         with Image.open(target) as prior:
-            same = prior.convert("RGB").size == image.convert("RGB").size and ImageChops.difference(prior.convert("RGB"), image.convert("RGB")).getbbox() is None
-        if not same:
-            raise ValueError("IMMUTABLE_INTERVENTION_OUTPUT_EXISTS")
-    else:
-        image.save(target, format="PNG")
+            cached = prior.convert("RGB")
+            current = image if image.mode == "RGB" else image.convert("RGB")
+            if cached.size != current.size or ImageChops.difference(cached, current).getbbox() is not None:
+                raise ValueError("IMMUTABLE_INTERVENTION_OUTPUT_EXISTS")
     return {"path": str(target), "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "size": list(image.size)}

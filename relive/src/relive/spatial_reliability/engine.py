@@ -7,6 +7,7 @@ from .dataset import parse_proposal
 from .operators import regions_equal
 from .protocol import (
     MAX_EVIDENCE_REGIONS,
+    SEMANTIC_STATUSES,
     ScientificStatus,
     classify_formal_result,
     controller_action,
@@ -52,7 +53,8 @@ def run_state_machine(*, sample_id: str, initial_proposal_raw: str,
                       verify_residual: Callable[[list[float], list[float]], str] | None = None,
                       verify_union: Callable[[list[list[float]]], dict[str, str]] | None = None,
                       mode: str = "relive_spatial",
-                      proposal_parser: Callable[[str | None], dict[str, Any]] = parse_proposal) -> dict[str, Any]:
+                      proposal_parser: Callable[[str | None], dict[str, Any]] = parse_proposal,
+                      require_parsed_residual_verdicts: bool = False) -> dict[str, Any]:
     """Pure bounded controller. Callbacks own inference/cache and intervention I/O."""
     if mode not in {"one_shot", "verify_only", "generic_retry", "relive_spatial"}:
         raise ValueError("UNKNOWN_SPATIAL_BASELINE_MODE")
@@ -132,13 +134,20 @@ def run_state_machine(*, sample_id: str, initial_proposal_raw: str,
             return state.__dict__
         residual_status = verify_residual(current, r2) if verify_residual else None
         state.trace.append({"stage": "KEEP_RESIDUAL", "status": residual_status})
+        if require_parsed_residual_verdicts and residual_status not in SEMANTIC_STATUSES:
+            state.status = ScientificStatus.TECHNICAL_FAILURE.value
+            return state.__dict__
         if residual_status != "SUPPORTED":
             state.status = ScientificStatus.RESIDUAL_REGION_NOT_SUFFICIENT.value
             return state.__dict__
         state.add_region(r2)
         union = verify_union(state.regions) if verify_union else {}
         state.trace.append({"stage": "EVIDENCE_SET_FORMAL", "result": union})
-        if union.get("keep") == "SUPPORTED" and union.get("drop") != "SUPPORTED":
+        if require_parsed_residual_verdicts and any(
+            union.get(variant) not in SEMANTIC_STATUSES for variant in ("keep", "drop")
+        ):
+            state.status = ScientificStatus.TECHNICAL_FAILURE.value
+        elif union.get("keep") == "SUPPORTED" and union.get("drop") != "SUPPORTED":
             state.status = ScientificStatus.EVIDENCE_SET_VERIFIED.value
         else:
             state.status = ScientificStatus.DEPENDENCY_UNRESOLVED.value
