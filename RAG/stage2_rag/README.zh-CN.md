@@ -87,7 +87,7 @@ printf 'STAGE2_EXP=%s\n' "$STAGE2_EXP"
 
 ## 3. 先跑固定的 5 题 smoke，再跑 30 题
 
-从 `nvidia-smi` 选择空闲 GPU，替换下方的 `GPU=0`。脚本依次运行 `00`、`10`、`01`、`11`，并做只读缓存回放。两轮共用实验缓存。先看 smoke 的 `generation_summary.json` 和 `cache_replay_audit.json`，再启动全量 STG。
+从 `nvidia-smi` 选择空闲 GPU，替换下方的 `GPU=0`。脚本依次运行 `00`、`10`、`01`、`11`，并做只读缓存回放。两轮共用实验缓存。先看 smoke 的 `generation_summary.json` 和 `cache_replay_audit.json`，再启动 30 题对照。
 
 ```bash
 GPU=0
@@ -128,3 +128,50 @@ cat "$STAGE2_EXP/stg30/comparison/comparison.json"
 ```
 
 `run/<arm>/claim_bank.jsonl` 每题一条，包含 Stage 1 状态、冻结需求、原题编译的时间范围、卡片 ID 和生成校验记录。`run/<arm>/claims.jsonl` 是可供后续审查的模板。`comparison.json` 统计同一分母上的结构可用率、弃答或失效状态和交互差。需求引用是否相关以及假设是否有帮助仍需语义审查。全程不读视频或 GT，无 Stage 1 重跑。Replay 用原路径的缓存与同一题数，逐行验证并检查缓存字节未变化。
+
+## 4. 用 RAG Stage 1 跑全部 780 道 STG 题
+
+`arm10` 预检按源记录索引保留 question manifest 中的每一道 STG 题，包括问题文本重复的记录。它核对两份封存输入和每道题的身份，只取既有 RAG Stage 1 计划的 requirements 和状态。全量运行沿用 `10` 组的 V4.1 模板及跳过策略，Stage 2 `knowledge_cards` 为空。用新实验目录和缓存即可保留 30 题实验。
+
+先按第 1 节进入含有 `RAG.stage2_rag.arm10` 的工作树，并设置固定的 V4.1 `PYTHONPATH`。下方预检可以在 CPU 上执行。`OLD_STAGE2` 使用已完成 30 题实验的实际路径，复用其中的模型配置。
+
+```bash
+QUESTIONS_DIR="$RAG_RESULTS_REPO/RAG/output/stage1_rag_smoke_20261128_233005/questions"
+STAGE1_RAG_RUN="$RAG_RESULTS_REPO/RAG/output/stage1_rag_tal_stg_dense_VCSLmS/run"
+OLD_STAGE2="$RAG_RESULTS_REPO/RAG/output/stage2_rag_stg_EJctEg"
+STG780=$(mktemp -d "$RAG_RESULTS_REPO/RAG/output/stage2_stg780_arm10_XXXXXX")
+
+python -m RAG.stage2_rag.arm10 \
+  --questions-dir "$QUESTIONS_DIR" \
+  --stage1-rag-run "$STAGE1_RAG_RUN" \
+  --config "$OLD_STAGE2/preflight/config.json" \
+  --output-dir "$STG780/preflight" &&
+printf 'STG780=%s\n' "$STG780"
+```
+
+预检应得到 `status=READY`、`sample_count=780` 和 `arms=["10"]`。检查 `stage2_eligible_count` 了解会送入 Stage 2 推理的题数。已完成的 Stage 1 批次中有 572 题具备可用 requirements，另有 200 题弃答、8 题技术失败。这 208 题在 Claim Bank 里保留为 `UPSTREAM_NOT_PLANNED`，有效模板的最终数量取决于 Stage 2 的输出校验。
+
+```bash
+nvidia-smi --query-gpu=index,name,memory.free,utilization.gpu --format=csv
+GPU=0  # 选择一张空闲卡
+LOG="$STG780/run_$(date +%Y%m%d_%H%M%S).log"
+
+nohup env CUDA_VISIBLE_DEVICES="$GPU" PYTHONUNBUFFERED=1 \
+  python -m RAG.stage2_rag run --arm 10 \
+  --preflight-dir "$STG780/preflight" --cache-dir "$STG780/cache" \
+  --output-dir "$STG780/run" --resume > "$LOG" 2>&1 &
+printf 'PID=%s\nLOG=%s\n' "$!" "$LOG"
+tail -f "$LOG"
+```
+
+中断后恢复原 `STG780` 路径和 Python 环境，再执行同一段后台命令。完成后检查 `claim_bank.jsonl` 有 780 行，`stage2_retrieval_status_counts` 为 `{"DISABLED":780}`。`claims.jsonl` 是展开后的待验证模板，行数根据每题保留的模板数变化。
+
+```bash
+wc -l "$STG780/run/claim_bank.jsonl" "$STG780/run/claims.jsonl"
+cat "$STG780/run/generation_summary.json"
+
+python -m RAG.stage2_rag replay --arm 10 \
+  --preflight-dir "$STG780/preflight" --cache-dir "$STG780/cache" \
+  --run-dir "$STG780/run" --output-dir "$STG780/replay"
+cat "$STG780/replay/cache_replay_audit.json"
+```
