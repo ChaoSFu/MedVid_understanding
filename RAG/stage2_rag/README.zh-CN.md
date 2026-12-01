@@ -15,25 +15,41 @@ Stage 1 的弃答和技术失败保留在所有组的分母中，对应样本记
 
 ## 1. 在服务器通过 Git 获取代码
 
-从运行过 Stage 1 RAG 的工作区获取两个代码版本。Stage 2 实验代码和 STG V4.1 各用一个 worktree，历史运行继续从原目录读取。已有对应 worktree 时，将变量设为实际路径。
+从运行过 Stage 1 RAG 的工作区获取两个代码版本。Stage 2 实验代码和 STG V4.1 各用一个 worktree，历史运行继续从原目录读取。V4.1 依赖固定在 `eb8edbf`，用带提交号的目录避免误用早期同名包。
 
 ```bash
 conda activate MedVidU-cu124
 RAG_RESULTS_REPO=/home/huihui/codes/MedVid_understanding_rag_stage1
 RAG_REPO=/home/huihui/codes/MedVid_understanding_stage2_rag_stg
 git -C "$RAG_RESULTS_REPO" fetch origin codex/relive-stage2-rag-stg
-GIT_LFS_SKIP_SMUDGE=1 git -C "$RAG_RESULTS_REPO" worktree add --detach "$RAG_REPO" FETCH_HEAD
+if [ ! -e "$RAG_REPO" ]; then
+  GIT_LFS_SKIP_SMUDGE=1 git -C "$RAG_RESULTS_REPO" worktree add --detach "$RAG_REPO" FETCH_HEAD
+fi
 
-STG_V41_REPO=/home/huihui/codes/MedVid_understanding_stg_v41
-if [ ! -d "$STG_V41_REPO/relive/src/relive/stg_claim_bank_v41" ]; then
-  git -C "$RAG_RESULTS_REPO" fetch origin codex/relive-stg-claim-bank-v41
+STG_V41_COMMIT=eb8edbf01db8fbec1cc48427e0244c799d59902c
+STG_V41_REPO=/home/huihui/codes/MedVid_understanding_stg_v41_eb8edbf
+if [ ! -e "$STG_V41_REPO" ]; then
+  git -C "$RAG_RESULTS_REPO" fetch origin codex/relive-stg-claim-bank-v41 &&
   GIT_LFS_SKIP_SMUDGE=1 git -C "$RAG_RESULTS_REPO" worktree add --detach \
-    "$STG_V41_REPO" eb8edbf01db8fbec1cc48427e0244c799d59902c
+    "$STG_V41_REPO" "$STG_V41_COMMIT"
 fi
 cd "$RAG_REPO"
-export PYTHONPATH="$STG_V41_REPO/relive/src${PYTHONPATH:+:$PYTHONPATH}"
-python -m RAG.stage2_rag --help
+export PYTHONPATH="$STG_V41_REPO/relive/src"
+test "$(git -C "$STG_V41_REPO" rev-parse HEAD)" = "$STG_V41_COMMIT" &&
+python - "$STG_V41_REPO" <<'PY'
+import sys
+from pathlib import Path
+from relive.stg_claim_bank_v41 import scope
+
+expected = Path(sys.argv[1], 'relive/src/relive/stg_claim_bank_v41/scope.py').resolve()
+loaded = Path(scope.__file__).resolve()
+if loaded != expected:
+    raise SystemExit(f'Wrong V4.1 import: {loaded}. Expected {expected}')
+print('V4.1 scope loaded from', loaded)
+PY
 ```
+
+看到 `V4.1 scope loaded from` 后再执行预检。`STG_V41_CHECKOUT_REQUIRED` 如果指向 `relive.stg_claim_bank_v41.scope`，重新执行这一节以选中固定版本。已成功冻结的 `cohort/` 可继续使用，从预检开始即可。
 
 ## 2. 从服务器已有结果重建题集并预检
 
@@ -63,7 +79,7 @@ STAGE2_CONFIG="$STG_V41_REPO/relive/configs/qwen35_9b_stg_claim_bank_v41.yaml"
 python -m RAG.stage2_rag preflight \
   --cohort-dir "$COHORT" --stage1-no-rag "$STAGE1_NO_RAG" \
   --index-dir "$STAGE2_INDEX" --config "$STAGE2_CONFIG" \
-  --output-dir "$STAGE2_EXP/preflight"
+  --output-dir "$STAGE2_EXP/preflight" &&
 printf 'STAGE2_EXP=%s\n' "$STAGE2_EXP"
 ```
 
