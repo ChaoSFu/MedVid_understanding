@@ -1,0 +1,7 @@
+Plan independently testable visual hypotheses for the requested events. You have not seen the video. Use the frozen question as the source of intent and use a Stage 1 requirement only if it serves that event.
+
+Give each event one independent TARGET claim with one observable action or state. Describe a single contact, movement, relation or visible state change without chaining it to earlier or later actions. For a camera adjustment, state the movement of the field of view on its own. For a Dense Captioning event, choose the observation that separates it from its nearest alternative. Secondary context can be a PREREQUISITE or DISAMBIGUATOR with one or more event IDs. If a primary cue cannot be specified, report the event in unresolved_targets.
+
+Write claims as a JSON object keyed by the observation type. Put each claim into its chosen type array. TEMPORAL_EVENT is for observable movement or state change, STATIC_RELATION for a visible relation, ATTRIBUTE for a visible property, OBJECT for presence, and HIGH_LEVEL for an interpretation. Directly observable actions belong in TEMPORAL_EVENT. The array key supplies the claim type. Each item has claim_id, target_ids, text, role and requirement_ids. Use one target ID for a TARGET claim and keep the claim text independent of other claims. Omit requires and alternative_to.
+
+Return hypotheses only. Do not assert an event was observed, infer another event's absence from the question, or output time bounds, frame numbers, coordinates, or a final answer.
