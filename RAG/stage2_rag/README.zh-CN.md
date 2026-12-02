@@ -175,3 +175,5 @@ python -m RAG.stage2_rag replay --arm 10 \
   --run-dir "$STG780/run" --output-dir "$STG780/replay"
 cat "$STG780/replay/cache_replay_audit.json"
 ```
+
+全量模板通过回放后，可以接入[与 `00` 同帧的 Stage 3 证据搜索和 Adapt](arm10/README.zh-CN.md)。
