@@ -1,0 +1,33 @@
+format: relive-stage2-target-aware-v425-experiment-v1
+cohort: dev90
+smoke_cohort: smoke6
+backbone_config: configs/qwen35_9b_hypothesis_graph_stage2_v3_1.yaml
+knowledge:
+  default: frozen_stage1_only
+  optional_stratum: frozen_stage1_plus_direct_index
+  direct_stratum_limits:
+    top_k: 4
+    context_bytes: 6000
+arms:
+  E0: historical_normalized_v423
+  E1: historical_constrained_v424
+  E2: prospective_role
+  E3: prospective_role_and_discriminative_planning
+  E4: e3_and_audited_stable_hold_gate
+  E5: e4_and_limited_target_retry
+retry:
+  enabled_arms: [E5]
+  max_additional_calls_per_question: 1
+  max_retries_per_target: 1
+  preserve_specific_abstentions: true
+review:
+  fixed_seed: relive-v425-review-v1
+  additional_dev_questions_per_qa_type: 4
+development_targets:
+  planable_target_coverage_min: 0.90
+  structural_pass_rate_min: 0.95
+  unnecessary_abstention_rate_max: 0.05
+  event_binding_accuracy: 1.0
+  evidence_independence_violations: 0
+  gt_leakage: 0
+  unverified_claim_rate: 1.0
