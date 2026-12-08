@@ -1,0 +1,24 @@
+format: relive-tal-action-identity-v43-experiment-v1
+backbone_config: configs/qwen35_9b_hypothesis_graph_stage2_v3_1.yaml
+cohorts:
+  smoke2: {source: smoke6, targets: 2}
+  tal30: {source: dev90, targets: 30}
+historical_control:
+  version: V4.2.5
+  arm: E3
+  output: initial
+arms:
+  T1: {question: false, requirements: false, direct_rag: false, output: TEXT}
+  T2: {question: false, requirements: false, direct_rag: false, output: JSON}
+  T3: {question: true, requirements: false, direct_rag: false, output: JSON}
+  T4: {question: true, requirements: true, direct_rag: false, output: JSON}
+  T5: {question: true, requirements: false, direct_rag: true, output: JSON}
+  T6: {question: true, requirements: true, direct_rag: true, output: JSON}
+decoder: FROZEN_GREEDY_ORDINARY_GENERATION
+retry_calls: 0
+repair_calls: 0
+critic_calls: 0
+development_targets:
+  structural_coverage_min: 0.95
+  independently_reviewed_usable_coverage_min: 0.90
+  target_binding_accuracy: 1.0
