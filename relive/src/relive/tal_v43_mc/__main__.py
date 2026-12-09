@@ -12,6 +12,24 @@ from .review import evaluate
 from .workflow import prepare, run
 
 
+def _placement_diagnostic(error):
+    if str(error) != "LOCAL_HF_MODEL_PLACEMENT_FAILURE" or error.__cause__ is None:
+        return {}
+    cause = error.__cause__
+    message = str(cause).casefold()
+    signatures = (
+        ("CUDA_OUT_OF_MEMORY", ("cuda out of memory", "cuda error: out of memory")),
+        ("OUT_OF_MEMORY_DURING_PLACEMENT", ("out of memory",)),
+        ("CUDA_INVALID_DEVICE_ORDINAL", ("invalid device ordinal", "device index out of range")),
+        ("CUDA_UNAVAILABLE", ("no cuda gpus are available", "no nvidia driver", "not compiled with cuda")),
+        ("CUDA_INITIALIZATION_FAILURE", ("cuda driver", "cuda initialization", "cuda error: initialization")),
+        ("CUDA_INCOMPATIBLE_BUILD", ("no kernel image", "invalid device function", "not compatible with the current pytorch")),
+        ("META_TENSOR_DURING_PLACEMENT", ("copy out of meta tensor",)),
+    )
+    code = next((label for label, phrases in signatures if any(s in message for s in phrases)), "UNKNOWN_PLACEMENT_FAILURE")
+    return {"placement_diagnostic": code, "placement_cause_type": type(cause).__name__}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -46,7 +64,7 @@ def main(argv=None):
             args["replay_of"] = args.pop("run_dir", None)
             summary = run(**args)
     except (OSError, ValueError, KeyError, RuntimeError, ImportError) as exc:
-        print(canonical_json({"status": "FAIL", "mode": mode, "error": str(exc)}), flush=True)
+        print(canonical_json({"status": "FAIL", "mode": mode, "error": str(exc), **_placement_diagnostic(exc)}), flush=True)
         return 2
     print(canonical_json(summary), flush=True)
     return 0

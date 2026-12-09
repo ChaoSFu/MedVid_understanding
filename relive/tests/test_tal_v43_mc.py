@@ -1,8 +1,11 @@
 """Paired TAL prompt parity, exposure, full candidate retention, and blind review."""
 
 import csv
+from contextlib import redirect_stdout
+import io
 import json
 import unittest
+from unittest.mock import patch
 
 from relive.backends.base import Backend
 from relive.claim_revalidation.offline import write
@@ -11,6 +14,7 @@ from relive.hypothesis_graph.sources import rows
 from relive.stage2_target_aware_v42.sources import write_csv
 from relive.storage.artifacts import canonical_json
 from relive.tal_v43 import contract as legacy
+from relive.tal_v43_mc.__main__ import main
 from relive.tal_v43_mc.contract import PROMPT, audit, request
 from relive.tal_v43_mc.review import CLAIM_FLAGS, CLAIM_FORM, TARGET_FORM, evaluate
 from relive.tal_v43_mc.workflow import INPUTS, RAW, TARGETS, prepare, run
@@ -64,6 +68,21 @@ class MultiClaimTests(unittest.TestCase):
         write(index / "manifest.json", FixtureIndex.manifest)
         self.prepared = prepare(cohort_dir=self.cohort, index_dir=index, output_dir=self.exp, _index=FixtureIndex())
         self.binding = {"experiment_dir": self.exp, "config": MOCK_CONFIG, "cache_dir": self.root / "cache"}
+
+    def test_cli_reports_placement_failure_kind_without_raw_cause(self):
+        def fail_placement(**_kwargs):
+            try:
+                raise RuntimeError("CUDA out of memory. Internal diagnostic details.")
+            except RuntimeError as cause:
+                raise RuntimeError("LOCAL_HF_MODEL_PLACEMENT_FAILURE") from cause
+
+        args = ["run", "--experiment-dir", "inputs", "--config", "config", "--cache-dir", "cache", "--output-dir", "out"]
+        with patch("relive.tal_v43_mc.__main__.run", side_effect=fail_placement), redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(main(args), 2)
+        result = json.loads(log.getvalue())
+        self.assertEqual(result["placement_diagnostic"], "CUDA_OUT_OF_MEMORY")
+        self.assertEqual(result["status"], "FAIL")
+        self.assertNotIn("Internal diagnostic details", log.getvalue())
 
     def test_prompt_parity_and_unexposed_variants(self):
         exposed, missing = rows(self.exp / INPUTS)

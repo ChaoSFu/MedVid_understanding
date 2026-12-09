@@ -72,12 +72,16 @@ python -m relive.tal_v43_mc audit --config "$CONFIG" \
   --output-dir "$OUT/root_cause"
 ```
 
-以下后台命令先完成 smoke2、零调用回放和结构检查，再运行固定 TAL30。弃答和候选组大小由结果记录，扩展检查只检查技术失败和精确回放。
+以下后台命令先完成 smoke2、零调用回放和结构检查，再运行固定 TAL30。弃答和候选组大小由结果记录，扩展检查只检查技术失败和精确回放。命令会复用已经封存的输入和已完成产物。进入新终端后先加载本轮 `paths.sh`，然后根据当前 `nvidia-smi` 选择 `GPU`。后台进程使用本次传入的物理卡号和对应 UUID。
 
 ```bash
+LOG=$(mktemp "$OUT/multi_claim.XXXXXX")
 nohup bash -c '
   set -euo pipefail
   source "$1/paths.sh"
+  gpu_uuid=$(nvidia-smi -i "$2" --query-gpu=uuid --format=csv,noheader)
+  test -n "$gpu_uuid"
+  printf "GPU index=%s UUID=%s\n" "$2" "$gpu_uuid"
   cd "$REPO/relive"
   export PYTHONPATH="$PWD/src:$RAG_REPO"
 
@@ -90,16 +94,24 @@ nohup bash -c '
     run="$OUT/${group}_run"
     replay="$OUT/${group}_replay"
     review="$OUT/${group}_evaluation"
-    python -u -m relive.tal_v43_mc prepare --cohort-dir "$frozen" \
-      --plain-bank "$PLAIN" --index-dir "$INDEX" --output-dir "$inputs"
+    if [[ ! -f "$inputs/manifest.json" ]]; then
+      python -u -m relive.tal_v43_mc prepare --cohort-dir "$frozen" \
+        --plain-bank "$PLAIN" --index-dir "$INDEX" --output-dir "$inputs"
+    fi
 
     args=(--experiment-dir "$inputs" --config "$CONFIG" --cache-dir "$OUT/cache")
-    CUDA_VISIBLE_DEVICES="$GPU" python -u -m relive.tal_v43_mc run "${args[@]}" \
-      --progress --output-dir "$run"
-    CUDA_VISIBLE_DEVICES="" python -u -m relive.tal_v43_mc replay "${args[@]}" \
-      --run-dir "$run" --output-dir "$replay"
-    CUDA_VISIBLE_DEVICES="" python -u -m relive.tal_v43_mc evaluate --experiment-dir "$inputs" \
-      --run-dir "$run" --replay-dir "$replay" --output-dir "$review" > "$OUT/${group}_evaluation.log"
+    if [[ ! -f "$run/manifest.json" ]]; then
+      CUDA_VISIBLE_DEVICES="$gpu_uuid" python -u -m relive.tal_v43_mc run "${args[@]}" \
+        --progress --output-dir "$run"
+    fi
+    if [[ ! -f "$replay/manifest.json" ]]; then
+      CUDA_VISIBLE_DEVICES="" python -u -m relive.tal_v43_mc replay "${args[@]}" \
+        --run-dir "$run" --output-dir "$replay"
+    fi
+    if [[ ! -f "$review/manifest.json" ]]; then
+      CUDA_VISIBLE_DEVICES="" python -u -m relive.tal_v43_mc evaluate --experiment-dir "$inputs" \
+        --run-dir "$run" --replay-dir "$replay" --output-dir "$review" > "$3.${group}.evaluation"
+    fi
     if [[ "$group" == smoke2 ]]; then
       python - "$review/evaluation_summary.json" << "PY"
 import json
@@ -113,12 +125,15 @@ print("smoke2 engineering gate PASS")
 PY
     fi
   done
-' _ "$OUT" > "$OUT/multi_claim.log" 2>&1 < /dev/null &
-echo "$!" > "$OUT/multi_claim.pid"
-tail -f "$OUT/multi_claim.log"
+' _ "$OUT" "$GPU" "$LOG" > "$LOG" 2>&1 < /dev/null &
+echo "$!" > "$LOG.pid"
+printf 'LOG=%s\n' "$LOG"
+tail -f "$LOG"
 ```
 
 重连后加载本次输出目录的 `paths.sh`。`*_run/raw_claim_sets.jsonl` 保存逐臂原始响应、停止原因和 token 统计。`target_results.jsonl` 保留原始可解析候选、结构拒绝和结构通过的 `UNVERIFIED` 条目。`*_replay/run_summary.json` 记录精确回放状态、cache 命中、零新调用和零 cache 写入。中断后可复用同一封存输入和 cache，在新的 run 目录恢复已有请求结果。
+
+`LOCAL_HF_MODEL_PLACEMENT_FAILURE` 发生在模型加载后迁移到逻辑 `cuda:0` 时。查看日志新增的 `placement_diagnostic` 和 `nvidia-smi` 的当前显存。启动失败时，原输入已封存，尚无生成调用。用空闲物理卡重启同一个 `OUT`，保留配置的 `cuda:0`，由 UUID 将本次物理卡映射为逻辑 `cuda:0`。
 
 ## 盲审与成对评估
 
