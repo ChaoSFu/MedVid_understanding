@@ -77,3 +77,26 @@ class TAL44Tests(unittest.TestCase):
         self.assertEqual(comparisons["SG3-MC2"]["target_level"]["independent_useful_claims_per_target"]["delta"], 0)
         self.assertEqual(comparisons["SG3-MC2"]["target_level"][FAILURE_FIELDS[0]]["n_target_pairs"], 0)
         self.assertEqual(interaction["visual_semantic_coverage"]["delta"], 1)
+
+    def test_empty_result_needs_target_review_before_contributing_semantic_zero(self):
+        row = public_row()
+        abstention = canonical_json({"claims": [], "abstention_reason": "The target does not identify a specific action."})
+        invalid = "{"
+        empty = {"SG1": abstention, "SG3": invalid}
+        results = []
+        for arm in ARMS:
+            text = empty.get(arm, raw_call()["raw_response"])
+            call = {**raw_call(), "raw_response": text, "raw_response_sha256": stable_hash(text)}
+            results.append({**_result(row, "SG1", call), "arm": arm})
+        key = row["sample_key"]
+        metric = "independent_useful_claims_per_target"
+        pending = _summary_units(results, {}, {})
+        self.assertEqual([pending[(key, a)]["row"]["status"] for a in empty], ["MODEL_ABSTAINED", "INVALID_OUTPUT"])
+        self.assertTrue(all(pending[(key, a)]["scores"][metric] is None for a in empty))
+        self.assertTrue(all(pending[(key, a)]["scores"]["claims_per_target"] == 0 for a in empty))
+        _, pairs, _ = _compare(pending, [key])
+        self.assertEqual(pairs["SG3-SG1"]["target_level"][metric], {"n_target_pairs": 0, "delta": None, "ci95": None})
+        reviews = {(key, a): {"semantic_usability": "UNUSABLE", "visual_semantic_coverage": "0", "discriminability": "0"}
+                   for a in empty}
+        scored = _summary_units(results, {}, reviews)
+        self.assertTrue(all(scored[(key, a)]["scores"][metric] == 0 for a in empty))

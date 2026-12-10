@@ -82,8 +82,11 @@ def _summary_units(results, claim_index, target_index):
         counts = _claim_counts(claim_reviews)
         complete = len(claim_reviews) == len(row["candidates"])
         verdict = target.get("semantic_usability")
+        # An empty response has no claim rows. It becomes a scored zero once
+        # the target review confirms the empty set, rather than by vacuity.
+        useful_scored = complete and (bool(row["candidates"]) or verdict is not None)
         scores = {"claims_per_target": len(row["claims"]), "raw_candidates_per_target": len(row["candidates"]),
-                  "independent_useful_claims_per_target": counts[USEFUL] if complete else None,
+                  "independent_useful_claims_per_target": counts[USEFUL] if useful_scored else None,
                   "usable": int(verdict == "USABLE") if verdict else None}
         for metric in SET_SCORES:
             value = target.get(metric)
