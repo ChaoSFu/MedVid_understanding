@@ -1,0 +1,17 @@
+{
+  "format": "relive-tal-v44-semantic-multi-claim-v1",
+  "historical_controls": ["MC1", "MC2"],
+  "variants": {
+    "SG1": ["semantic_grounding"],
+    "SG2": ["atomic_refinement"],
+    "SG3": ["semantic_grounding", "atomic_refinement"]
+  },
+  "scope": "TAL_STAGE2_TEXT_ONLY_DIAGNOSTIC",
+  "smoke_count": 3,
+  "smoke_seed": "tal-v44-smoke3-v1",
+  "stage1_requirements": "SAME_FROZEN_PLAIN_REQUIREMENTS_AS_MC2",
+  "stage2_direct_rag": false,
+  "response_mode": "V43_MINIMAL_JSON",
+  "claim_count_guidance": "UNCHANGED_MC2",
+  "attempts_per_arm_target": 1
+}
